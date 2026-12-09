@@ -64,17 +64,39 @@ merged_stage = current_dim.join(
     "full_outer"
 )
 
+# Defensive check: because the join condition uses DataFrame-qualified
+# references (current_dim.emp_id == updates_df.emp_id) instead of a string
+# column name, Spark does NOT deduplicate the join key column. Both
+# current_dim.emp_id and updates_df.emp_id are carried forward into
+# merged_stage under the identical unqualified name 'emp_id'. Log this so
+# future join changes that reintroduce duplicate columns are caught early
+# in CloudWatch logs rather than surfacing only as a delayed
+# AnalysisException during .select().
+logger.info("merged_stage columns: %s", merged_stage.columns)
+duplicate_columns = [c for c in set(merged_stage.columns) if merged_stage.columns.count(c) > 1]
+if duplicate_columns:
+    logger.warning("Duplicate columns detected after join: %s", duplicate_columns)
+
 logger.info("Transforming SCD type 2 records and projecting schema...")
 
-# FAILS HERE: emp_id is present in both current_dim and updates_df
-# Spark cannot determine which table's emp_id to select without disambiguation
-final_audit = merged_stage.select(
-    col("emp_id"),
-    coalesce(updates_df.emp_name, current_dim.emp_name).alias("resolved_name"),
-    when(updates_df.department != current_dim.department, lit("DEPT_CHANGE"))
-    .otherwise(lit("NO_CHANGE")).alias("change_type"),
-    coalesce(updates_df.effective_date, current_dim.start_date).alias("record_timestamp")
-)
+try:
+    # FIXED: emp_id is present in both current_dim and updates_df after the
+    # full outer join, and Spark cannot determine which table's emp_id to
+    # select without disambiguation (AMBIGUOUS_REFERENCE). Use coalesce
+    # across both qualified column references so that for new inserts
+    # (no current_dim row) the updates_df.emp_id value is used, and for
+    # unchanged/removed records (no updates_df row) the current_dim.emp_id
+    # value is used.
+    final_audit = merged_stage.select(
+        coalesce(current_dim['emp_id'], updates_df['emp_id']).alias("emp_id"),
+        coalesce(updates_df.emp_name, current_dim.emp_name).alias("resolved_name"),
+        when(updates_df.department != current_dim.department, lit("DEPT_CHANGE"))
+        .otherwise(lit("NO_CHANGE")).alias("change_type"),
+        coalesce(updates_df.effective_date, current_dim.start_date).alias("record_timestamp")
+    )
 
-final_audit.show(10, truncate=False)
-job.commit()
+    final_audit.show(10, truncate=False)
+    job.commit()
+except Exception as e:
+    logger.error("Glue job failed before commit: %s", str(e), exc_info=True)
+    raise
