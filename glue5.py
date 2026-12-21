@@ -64,16 +64,24 @@ merged_stage = current_dim.join(
     "full_outer"
 )
 
+# Post-join schema validation: log dtypes to surface any column-name collisions early
+logger.info("Post-join schema: %s", merged_stage.dtypes)
+
 logger.info("Transforming SCD type 2 records and projecting schema...")
 
-# FAILS HERE: emp_id is present in both current_dim and updates_df
-# Spark cannot determine which table's emp_id to select without disambiguation
+# FIX: Use coalesce(updates_df['emp_id'], current_dim['emp_id']) to resolve the
+# AMBIGUOUS_REFERENCE error. After a full outer join both sides retain their own
+# emp_id column under the same name. The unqualified col('emp_id') cannot be
+# resolved by Spark's analyzer. coalesce correctly handles all three join cases:
+#   - matched rows:      both sides non-null  -> updates_df.emp_id is used
+#   - left-only rows:    updates_df.emp_id is null  -> current_dim.emp_id is used
+#   - right-only rows:   current_dim.emp_id is null -> updates_df.emp_id is used
 final_audit = merged_stage.select(
-    col("emp_id"),
-    coalesce(updates_df.emp_name, current_dim.emp_name).alias("resolved_name"),
-    when(updates_df.department != current_dim.department, lit("DEPT_CHANGE"))
+    coalesce(updates_df["emp_id"], current_dim["emp_id"]).alias("emp_id"),
+    coalesce(updates_df["emp_name"], current_dim["emp_name"]).alias("resolved_name"),
+    when(updates_df["department"] != current_dim["department"], lit("DEPT_CHANGE"))
     .otherwise(lit("NO_CHANGE")).alias("change_type"),
-    coalesce(updates_df.effective_date, current_dim.start_date).alias("record_timestamp")
+    coalesce(updates_df["effective_date"], current_dim["start_date"]).alias("record_timestamp")
 )
 
 final_audit.show(10, truncate=False)
